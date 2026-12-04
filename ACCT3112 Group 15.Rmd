@@ -1,5 +1,5 @@
 ---
-title: " The Impact of Corporate Innovation on Future Stock Returns "
+title: "The Impact of Corporate Innovation on Future Stock Returns"
 author: "Group 15"
 date: "2026-12-01"
 output:
