@@ -1,0 +1,820 @@
+---
+title: "\Large The Impact of Corporate Innovation on Future Stock Returns"
+author: "Group 15"
+date: "2026-12-01"
+output:
+  html_document:
+    toc: true
+    df_print: paged
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    keep_tex: true
+    extra_dependencies:
+    - placeins
+    - pdflscape
+    - booktabs
+    - longtable
+subtitle: ACCT 3112 Accounting Data Management and Analytics
+urlcolor: blue
+linkcolor: black
+fontsize: 12pt
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(DBI)
+library(RPostgres)
+library(dbplyr)
+library(stargazer)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+```
+
+```{r, echo=FALSE, eval=FALSE}
+wrds <- 
+  dbConnect( 
+    Postgres(), 
+    host = 'wrds-pgdata.wharton.upenn.edu', 
+    port = 9737, 
+    sslmode = 'require', 
+    dbname = 'wrds', 
+    user = 'user', 
+    password = 'password')
+```
+
+```{r, echo=FALSE, eval=FALSE}
+msf <-
+  wrds %>%
+  tbl(in_schema("crsp", "msf")) %>%
+  filter(date >= as.Date("2011-01-01"),
+         date <= as.Date("2020-12-31")) %>%
+  select(permno, permco, date, prc, ret, shrout) %>%
+  collect() 
+
+msenames <-
+  wrds %>%
+  tbl(in_schema("crsp", "msenames")) %>%
+  select(permno, namedt, nameendt, shrcd, exchcd, ticker, comnam) %>%
+  collect()
+
+ccm <-
+  wrds %>%
+  tbl(in_schema("crsp", "ccmxpf_linktable")) %>%
+  filter(substr(linktype, 1, 1) == "L",
+         linkprim %in% c("C", "P")) %>%
+  select(gvkey,
+         iid = liid,
+         permno = lpermno,
+         linkdt,
+         linkenddt) %>%
+  collect()
+
+ccm <-
+  ccm %>%
+  mutate(linkdt = as.Date(linkdt),
+         linkenddt = coalesce(as.Date(linkenddt),
+                              as.Date("9999-12-31")))
+```
+
+```{r, echo=FALSE, eval=FALSE}
+comp <-
+  wrds %>%
+  tbl(in_schema("comp", "funda")) %>%
+  filter(fyear >= 2010L,
+         fyear <= 2019L,
+         indfmt == "INDL",
+         datafmt == "STD",
+         consol == "C",
+         popsrc == "D") %>%
+  select(gvkey, iid, datadate, fyear, at, sale, ceq, ni, xrd, 
+         dltt, dlc, che, capx,sich) %>%
+  collect()
+```
+
+```{r, echo=FALSE, eval=FALSE}
+patents_meta <-
+  wrds %>%
+  tbl(in_schema(
+    "wrdsapps",
+    "uspatents_meta")) %>%
+  mutate(grant_year = year(grantdate)) %>%
+  filter(grant_year >= 2011L,
+         grant_year <= 2019L) %>%
+  select(patnum, grantdate, forward_cites) %>%
+  collect()
+
+patents_link <-
+  wrds %>%
+  tbl(in_schema( 
+    "wrdsapps",
+    "uspatents_gvkey_linking")) %>%
+  filter(!is.na(gvkey)) %>%
+  collect()
+```
+
+```{r, echo=FALSE, eval=FALSE}
+saveRDS(msf, file = "msf")
+saveRDS(msenames, file = "msenames")
+saveRDS(ccm, file = "ccm")
+saveRDS(comp, file = "comp")
+saveRDS(patents_meta, file = "patents_meta")
+saveRDS(patents_link, file = "patents_link")
+
+dbDisconnect(wrds)
+```
+
+```{r, echo=FALSE}
+msf <-
+  readRDS("/Users/Chloe/Downloads/msf")
+msenames <-
+  readRDS("/Users/Chloe/Downloads/msenames")
+ccm <-
+  readRDS("/Users/Chloe/Downloads/ccm")
+comp <-
+  readRDS("/Users/Chloe/Downloads/comp")
+patents_meta <-
+  readRDS("/Users/Chloe/Downloads/patents_meta")
+patents_link <-
+  readRDS("/Users/Chloe/Downloads/patents_link")
+```
+
+```{r, echo=FALSE}
+firm_patents <-
+  patents_meta %>%
+  distinct(patnum, .keep_all = TRUE) %>%
+  inner_join(patents_link %>%
+               distinct(patnum, gvkey), by = "patnum") %>%
+  mutate(grant_year = year(grantdate)) %>%
+  group_by(gvkey, grant_year) %>%
+  summarise(patent_count = n_distinct(patnum),
+            total_citations = sum(forward_cites, na.rm = TRUE),
+            .groups = "drop")
+```
+
+```{r, echo=FALSE}
+comp_clean <-
+  comp %>%
+  mutate(datadate = as.Date(datadate)) %>%
+  group_by(gvkey, fyear) %>%
+  slice_max(datadate, n = 1, with_ties = FALSE) %>%
+  ungroup()
+```
+
+```{r, echo=FALSE}
+comp_clean <-
+  comp_clean %>%
+  left_join(
+    firm_patents,
+    by = c("gvkey", "fyear" = "grant_year")) %>%
+  mutate(patent_count = replace_na(patent_count, 0),
+         total_citations = replace_na(total_citations, 0), 
+         log_patents = log1p(patent_count),
+         log_citations = log1p(total_citations))
+```
+
+```{r, echo=FALSE}
+comp_ccm <-
+  comp_clean %>%
+  inner_join(ccm, by = c("gvkey","iid"), relationship = "many-to-many") %>%
+  filter(datadate >= linkdt,
+         datadate <= linkenddt)
+```
+
+```{r, echo=FALSE}
+msenames <-
+  msenames %>%
+  mutate(namedt = as.Date(namedt),
+         nameendt = coalesce(as.Date(nameendt), 
+                             as.Date("9999-12-31")))
+
+crsp_clean <-
+  msf %>%
+  mutate(date = as.Date(date)) %>%
+  inner_join(msenames, by = "permno", relationship = "many-to-many") %>%
+  filter(date >= namedt, 
+         date <= nameendt,
+         shrcd %in% c(10, 11),
+         exchcd %in% c(1, 2, 3))
+```
+
+```{r, echo=FALSE}
+annual_returns <-
+  crsp_clean %>%
+  mutate(year = year(date)) %>%
+  group_by(permno, year) %>%
+  summarise(annual_ret = prod(1 + ret, na.rm = TRUE) - 1,
+            market_cap = last(abs(prc) * shrout), .groups = "drop")
+```
+
+```{r, echo=FALSE}
+analysis_panel <-
+  comp_ccm %>%
+  inner_join(annual_returns, by = c("permno", "fyear" = "year"))
+```
+
+```{r, echo=FALSE}
+analysis_panel <-
+  analysis_panel %>%
+  arrange(permno, fyear) %>%
+  group_by(permno) %>%
+  mutate(future_return = lead(annual_ret)) %>%
+  ungroup()
+```
+
+\newpage
+
+# 1. Introduction
+
+Corporate innovation is widely regarded as a primary driver of long-term economic growth and firm value. In modern financial markets, a substantial portion of a firm's market capitalization is derived from intangible assets, research and development, and intellectual property rather than physical capital. Patents serve as a measurable, observable output of this innovation process and are frequently used by economists and investors as a proxy for a firm's technological progress and future growth prospects. 
+
+Prior research provides strong evidence linking innovation to market performance. Chronopoulos and Siougle (2026) show that firms with persistent patent grants earn higher future returns, with long-run drift following grant announcements. Hall et al. (2005) document that forward citation counts capture the technological significance of a patent and are strongly associated with higher market value. Hirshleifer et al. (2013) find that innovative efficiency, measured as patents or citations per dollar of R&D, strongly predicts future stock returns.
+
+This report examines the relation between innovation and stock returns using WRDS US Patents linked to Compustat and CRSP from 2011 to 2019. Specifically, we test three separate hypotheses: whether patent count, patent influence, and innovative efficiency each predict higher future stock returns. The remainder of the report outlines the hypotheses, describes the data and empirical design, presents the regression results, and concludes with an assessment of whether the empirical evidence supports the hypotheses.
+
+# 2. Objective 
+
+The objective of this report is to determine whether specific measures of corporate innovation predict higher future stock returns. By evaluating three distinct metrics, namely patent count, patent influence, and innovative efficiency, the report aims to assess whether innovation output is reflected in subsequent stock market performance.
+
+\newpage
+
+# 3. Hypotheses
+
+This report tests whether the stock market fully incorporates value-relevant information about corporate innovation. We formalize this by testing three progressive hypotheses, moving from the quantity of innovation to its quality, and finally to its efficiency.
+
+## 3.1 Firms with higher patent count earn higher future stock returns
+
+The first hypothesis focuses on the quantity of innovation output. Patent count is measured as the total number of granted patents a firm produces. Generating a larger volume of patents builds proprietary technological advantages, which are expected to support stronger subsequent market performance.
+
+## 3.2 Firms with more influential patents earn higher future stock returns
+
+The second hypothesis shifts the focus from the quantity of innovation to its quality. Patent influence is measured using forward citation counts. Firms whose patents are frequently cited by subsequent inventors are producing higher-quality technologies. These innovations often represent significant economic value, which is expected to be reflected in higher subsequent stock returns.
+
+## 3.3 Firms with higher innovative efficiency earn higher future stock returns 
+
+The third hypothesis examines how effectively firms convert research inputs into innovation outputs. Innovative efficiency is measured as the number of citations generated per dollar of Research and Development (R&D) expenditure. Firms with higher innovative efficiency generate greater technological impact for every dollar they invest in research, signaling superior research productivity and capital allocation. This efficiency is expected to result in higher future returns.
+
+\newpage
+
+# 4. Data Overview 
+
+The data employed in this study are collected from multiple databases available on the Wharton Research Data Services (WRDS) platform, including the CRSP Monthly Stock File (CRSP), Compustat Annual Fundamentals (Compustat), the CRSP-Compustat Merged Link Table (CCM), and the WRDS US Patent Database. The sample period covers fiscal years 2011 to 2019, which corresponds to the availability of patent related data in the WRDS patent database.
+
+CRSP provides stock returns and market information for publicly traded US firms, while Compustat provides firm-level financial statement data. The CCM Link Table is used to match firms across the CRSP and Compustat databases. Patent information, including patent counts and forward citations, is obtained from the WRDS US Patent Database and linked to firms through "gvkey" identifiers.
+
+Following data cleaning and merging, the final sample consists of 4,812 unique firms and 26,501 observations. The final dataset is used to investigate whether patent intensity, patent quality, and innovation efficiency are associated with future stock performance. 
+
+\newpage
+
+# 5. Data Analysis and Discussion
+
+## 5.1. Patent Trends
+
+To begin the analysis, this section provides a descriptive overview of corporate innovation trends within the sample by visualizing the baseline trends in patent output, citation impact, and R&D efficiency from 2011 to 2019.
+
+```{r, echo=FALSE}
+patent_trends <-
+  analysis_panel %>%
+  filter(fyear >= 2011L, fyear <= 2019L) %>%
+  group_by(fyear) %>%
+  summarise(total_patents = sum(patent_count, na.rm = TRUE),
+            pct_patenting_firms = mean(patent_count > 0, na.rm = TRUE) * 100,
+            mean_cites_per_patent = sum(total_citations, na.rm = TRUE) 
+            / pmax(sum(patent_count, na.rm = TRUE), 1), .groups = "drop")
+
+patent_trends %>%
+  ggplot(aes(x = fyear, y = total_patents)) +
+  geom_line(color = "darkblue", linewidth = 1) +
+  geom_point(color = "darkblue", size = 2) +
+  scale_x_continuous(breaks = 2011:2019) +
+  scale_y_continuous(labels = scales::comma, expand = expansion(mult = c(0.05, 0.12))) +
+  labs(title = "Figure 1: Total number of patents granted from 2011 to 2019",
+       x = "Year",
+       y = "Total Number of Granted Patents") +
+  theme_classic() +
+  theme(plot.title = element_text(hjust = 0.5, size = 12, face = "bold"))
+```
+
+**Figure 1** illustrates the total number of granted patents for the firms in our sample from 2011 to 2019. The trend shows a substantial overall increase in patenting activity, rising from approximately 51,000 patents in 2011 to over 74,000 in 2019. While there was a notable temporary decline in 2015, the overall trajectory recovered quickly, with particularly strong growth observed from 2017 to 2019. This upward trend highlights the increasing reliance on innovation output among publicly traded US firms.
+
+```{r, echo=FALSE}
+annual_trend <-
+  analysis_panel %>%
+  filter(fyear >= 2011L, fyear <= 2019L, !is.na(at), at > 0) %>%
+  mutate(rd_intensity = ifelse(!is.na(xrd) & xrd >= 0, xrd / at, NA_real_),
+         patents_per_rd = ifelse(!is.na(xrd) & xrd > 0, patent_count / xrd, NA_real_)) %>%
+  group_by(fyear) %>%
+  summarise(cites_per_patent = sum(total_citations, na.rm = TRUE) /
+              pmax(sum(patent_count, na.rm = TRUE), 1),
+            mean_log_cites_active = mean(log_citations[patent_count > 0], na.rm = TRUE),
+            mean_rd_intensity_pct = mean(rd_intensity, na.rm = TRUE) * 100,
+            median_rd_intensity_pct = median(rd_intensity, na.rm = TRUE) * 100,
+            mean_patents_per_rd = mean(patents_per_rd, na.rm = TRUE), .groups = "drop")
+```
+
+```{r, echo=FALSE}
+annual_trend %>%
+  ggplot(aes(x = fyear, y = cites_per_patent)) +
+  geom_line(color = "darkblue", linewidth = 1) +
+  geom_point(color = "darkblue", size = 2) +
+  scale_x_continuous(breaks = 2011:2019) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.12))) +
+  labs(title = "Figure 2: Forward Citations per Granted Patent from 2011 to 2019",
+    x = "Year",
+    y = "Total Citations / Total Patents") +
+  theme_classic() +
+  theme(plot.title = element_text(hjust = 0.5, size = 12, face = "bold"))
+```
+
+**Figure 2** displays the average number of forward citations per granted patent from 2011 to 2019. Unlike the total patent volume in Figure 1, the average citation rate exhibits a steep and continuous decline, falling from approximately 11 citations per patent in 2011 to roughly 1 citation per patent in 2019.
+
+This downward trend is an artifact of the data rather than a sudden drop in the quality of innovation. Because forward citations accumulate over time, patents granted in 2011 have had nearly a decade to be cited by subsequent inventors, whereas patents granted in 2019 have only had a short window to accumulate citations. This right-truncation bias explains the steep drop in the later years.
+
+```{r, echo=FALSE}
+annual_trend %>%
+  select(fyear, mean_rd_intensity_pct, mean_patents_per_rd) %>%
+  pivot_longer(cols = -fyear, names_to = "metric", values_to = "value") %>%
+  mutate(metric_label = recode(metric,
+                               mean_rd_intensity_pct = "Mean R&D Intensity (R&D / Assets)",
+                               mean_patents_per_rd = "Mean Patent Efficiency (Patents / R&D)")) %>%
+  ggplot(aes(x = fyear, y = value)) +
+  geom_line(color = "darkblue", linewidth = 1) +
+  geom_point(color = "darkblue", size = 2) +
+  facet_wrap(~metric_label, scales = "free_y", ncol = 1) +
+  scale_x_continuous(breaks = 2011:2019) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+  labs(title = "Figure 3: R&D Input Intensity vs. Patent Output Efficiency",
+       x = "Year",
+       y = NULL) +
+  theme_classic() +
+  theme(plot.title = element_text(hjust = 0.5, size = 12, face = "bold"))
+```
+
+**Figure 3** presents the time-series trends for two separate metrics of research and development. The top panel shows the mean number of patents generated per R&D dollar, capturing the efficiency of the firm's innovation output. The bottom panel displays the mean R&D intensity, representing the firm's research input. 
+
+The bottom panel reveals a clear upward trend in R&D intensity. This is consistent with the macro trend of publicly traded firms allocating an increasingly larger share of their asset base toward R&D. However, the top panel reveals a different story regarding efficiency. The number of patents per R&D dollar remains relatively flat and stable for most of the sample period, before experiencing a sharp spike in 2018 and 2019.
+
+These trends suggest that while firms have steadily increased their relative investment in R&D over the decade, the output efficiency did not immediately follow. It remained stable until the final two years, where the productivity of R&D spending jumped. With these trends established, we now proceed to the formal regression analysis.
+
+\newpage
+
+## 5.2. Relationship between Patent Count and Future Stock Returns
+
+### 5.2.1. Without Control Variables
+
+To test Hypothesis 1, we begin by examining the relationship between patent count and future stock returns without any firm-level control variables. We measure patent count as the natural logarithm of the total number of granted patents a firm produces. We first present a visual representation of this relationship using a quintile portfolio sort, followed by a simple regression.
+
+```{r, echo=FALSE}
+analysis_panel<-
+  analysis_panel %>%
+  mutate(log_patent_count = if_else(!is.na(at) & at > 0,
+                                    log1p(coalesce(patent_count, 0)), NA_real_))
+
+plot_data_pat_count <-
+  analysis_panel%>%
+  group_by(fyear) %>%
+  mutate(count_quintile = ntile(log_patent_count, 5)) %>%
+  ungroup() %>%
+  filter(!is.na(count_quintile)) %>%
+  group_by(count_quintile) %>%
+  summarise(avg_future_return = mean(future_return, na.rm = TRUE))
+
+plot_data_pat_count %>%
+  ggplot(aes(x = factor(count_quintile), y = avg_future_return)) +
+  geom_col(fill = "darkblue", width = 0.6) +
+  geom_text(aes(label = paste0(round(avg_future_return, 2))),
+            vjust = -0.5,
+            fontface = "bold",
+            size = 4) +
+  scale_y_continuous(expand = expansion(mult = c(0.02, 0.12))) +
+  labs(title = "Figure 4: Patent Count and Future Stock Return",
+       x = "Patent Count Quintile (1 = Lowest, 5 = Highest)",
+       y = "Average Future Return") +
+  theme_classic() +
+  theme(plot.title = element_text(hjust = 0.5, size = 12, face = "bold"))
+```
+
+**Figure 4** presents the relationship between patent count and future stock returns. Firms are sorted into quintiles based on the log of their patent count. It shows a generally upward trend in average future returns as patent count increases across quintiles, with the highest quintile (Quintile 5) earning the highest average return of 0.17. This pattern suggests that firms generating a larger volume of patents tend to achieve stronger future stock performance.
+
+\newpage
+
+```{r, results='asis', echo=FALSE}
+model_pat_count <-
+  lm(future_return ~ log_patent_count,
+    data = analysis_panel)
+
+stargazer(
+  model_pat_count,
+  type = "latex",
+  header = FALSE,
+  title = "Regression of Patent Count and Future Stock Returns",
+  dep.var.labels = "Future Return",
+  covariate.labels = "Patent Count",
+  digits = 3,
+  single.row = TRUE,
+  no.space = TRUE)
+```
+
+**Table 1** reports the results of a baseline regression of future stock returns on log patent count. The estimated coefficient for Patent Count is 0.011 and is statistically significant at the 1% level. This positive coefficient confirms that a higher volume of patents is associated with higher future returns. A one-unit increase in log patent count corresponds to a 1.1% increase in the following year's stock returns.
+
+Despite the statistical significance of the predictor, the model's explanatory power is modest, with an R² of 0.001. This indicates that patent count alone accounts for roughly 0.1% of the variation in future returns. This low R² shows that the model omits many critical drivers of stock prices, such as firm size, profitability, and leverage. Consequently, while patent count has a statistically significant relationship with future returns, it has limited explanatory power on its own.
+
+\newpage
+
+### 5.2.2. Adding control variables
+
+To address potential omitted variable bias and the influence of extreme observations in the baseline regression, we add standard firm-level control variables. A regression adding these controls reveals whether patent count truly has a significant relationship with future stock returns, or if the result was merely driven by underlying firm characteristics. Five control variables are added in the following model: 
+
+$${\text {Firm Size}} ={\text {log(Market Capitalization)}}$$
+
+$${\text {Leverage}} =\frac{\text {Total Debt}}{\text {Total Assets}}$$
+
+$${\text {Return on Assets}} =\frac{\text {Net Income}}{\text {Total Assets}}$$
+
+$${\text {Research and Development Intensity}} =\frac{\text {Research and Development Expense}}{\text {Total Assets}}$$
+
+$${\text {Cash Ratio}} =\frac{\text {Total Cash}}{\text {Total Assets}}$$
+
+```{r, echo=FALSE}
+analysis_panel <-
+  analysis_panel %>%
+  mutate(leverage = (dltt + dlc) / at, 
+         cash_ratio = che / at,
+         roa = ni / at,
+         firm_size = log(market_cap),
+         rd_intensity = xrd / at)
+```
+
+```{r, results='asis', echo=FALSE}
+model_pat_count <-
+  lm(future_return ~ log_patent_count + firm_size + leverage + roa + rd_intensity + cash_ratio,
+    data = analysis_panel)
+
+stargazer(
+  model_pat_count,
+  type = "latex",
+  header = FALSE,
+  align = FALSE,
+  title = "Regression of Patent Count and Future Stock Returns with Control Variables",
+  dep.var.labels = "Future Return",
+  covariate.labels = c(
+    "Log Patent Count",
+    "Firm Size",
+    "Leverage",
+    "ROA",
+    "R\\&D Intensity",
+    "Cash Ratio"),
+  digits = 3,
+  single.row = TRUE,
+  no.space = TRUE,
+  omit.stat = c("ser", "f"))
+```
+
+\newpage
+
+After incorporating these control variables, the coefficient for Log Patent Count increases from 0.011 to 0.017 and retains its statistical significance at the 1% level. The positive coefficient confirms that even after accounting for firm size, leverage, profitability, R&D intensity, and cash holdings, a higher volume of patents is associated with higher future stock returns. This suggests that the positive relationship observed in the baseline regression is not merely an artifact of firm characteristics.
+
+This amplification of the coefficient is economically notable. If the original baseline result had merely served as a substitute for other firm characteristics like size or R&D investment, the inclusion of these controls should have driven the estimate toward zero. The fact that the estimate increases instead indicates that patent count provides distinct informational value beyond standard financial variables. This confirms that the positive link between patent volume and subsequent returns is highly robust.
+
+Among the control variables, the coefficients for Leverage, ROA, and R&D Intensity are all positive and highly significant at the 1% level. This indicates that highly leveraged firms, more profitable firms, and firms investing more heavily in R&D tend to earn higher subsequent returns in this sample. Conversely, the coefficients for Firm Size and Cash Ratio are negative and statistically significant, suggesting that smaller firms with lower cash ratios tend to outperform in this specification.
+
+The explanatory power of the model remains modest but improves slightly, with an R² of 0.007. This indicates that while patent count and the selected control variables capture some variation in future returns, the vast majority of stock price movements are still driven by other unobserved factors. Consequently, while patent count exhibits a robust, statistically significant relationship with future returns, it still possesses limited explanatory power on its own.
+
+Overall, the results in **Tables 1** and **2** provide strong empirical support for Hypothesis 1, demonstrating that firms with higher patent counts earn significantly higher future stock returns.
+
+\newpage
+
+## 5.3. Relationship between Patent Quality and Future Stock Returns
+
+### 5.3.1. Without Control Variables
+
+```{r, echo=FALSE}
+analysis_panel <-
+  analysis_panel %>%
+  mutate(
+    citation_quality =
+      if_else(
+        patent_count > 0,
+        total_citations / patent_count,
+        0
+      ),
+    log_citation_quality =
+      log1p(citation_quality)
+  )
+``` 
+
+```{r, echo=FALSE}
+plot_data_quality <-
+  analysis_panel %>%
+  group_by(fyear) %>%
+  mutate(
+    quality_quintile =
+      ntile(
+        log_citation_quality,
+        5
+      )
+  ) %>%
+  ungroup() %>%
+  group_by(quality_quintile) %>%
+  summarise(
+    avg_future_return =
+      mean(
+        future_return,
+        na.rm = TRUE
+      )
+  )
+
+ggplot(
+  plot_data_quality,
+  aes(
+    x = factor(quality_quintile),
+    y = avg_future_return
+  )
+) +
+  geom_col(
+    fill = "steelblue",
+    width = 0.6
+  ) +
+  geom_text(aes(label = paste0(round(avg_future_return, 2))),
+            vjust = -0.5,
+            fontface = "bold",
+            size = 4) +
+  scale_y_continuous(expand = expansion(mult = c(0.02, 0.12))) +
+  labs(
+    title = "Figure 5: Patent Quality and Future Stock Returns",
+    x = "Patent Quality Quintile (1 = Lowest, 5 = Highest)",
+    y = "Average Future Return"
+  ) +
+  theme_classic() +
+  theme(plot.title = element_text(hjust = 0.5, size = 12, face = "bold"))
+```
+
+The figure presents the relationship between patent quality and future stock returns. Firms are sorted into quintiles based on patent quality, measured by patent citations per patent. It shows a generally increasing pattern in average future returns when patent quality rises across quintiles. This suggests that firms producing more influential patents tend to achieve superior future stock performance.
+
+\newpage
+
+```{r,  results='asis', message=FALSE, echo=FALSE}
+model_patent_quality <-
+  lm(
+    future_return ~
+      log_citation_quality,
+    data =
+      analysis_panel
+  )
+
+stargazer(
+  model_patent_quality,
+  header = FALSE,
+  type = "latex",
+  title = "Patent Quality and Future Stock Returns",
+  dep.var.labels = "Future Return",
+  covariate.labels = "Log Citation Quality",
+  digits = 3,
+  single.row = TRUE,
+  no.space = TRUE
+)
+```
+
+**Table 3** shows the regression examining the relationship between patent quality and future stock returns.Patent quality is measured using the log of citations per patent (Log Citation Quality). A higher value of patent quality indicates that a firm's patents receive more citations and are considered more influential.
+
+The coefficient of Log Citation Quality is 0.026 and it is statistically significant at the 1% level (p < 0.01). The positive coefficient suggests that firms with more influential patents tend to earn higher future stock returns. Specifically, a one unit increase in Log Citation Quality is associated with an increase of 2.6% in stock returns in next year. 
+
+However, although the coefficient is statistically significant, the explanatory power of the model remains relatively low. The R² is 0.001, which suggests that patent quality alone explains only around 0.1% of the variation in future stock returns. This low R² is not unusual as future returns are affected by many other critical factors, such as macroeconomic conditions, firm size, etc. Therefore, even economically meaningful predictors can explain only a small proportion of returns variation.
+
+\newpage
+
+### 5.3.2. Adding Control Variables
+
+```{r, results='asis', echo=FALSE}
+model_patent_quality_control <-
+  lm(
+    future_return ~
+      log_citation_quality +
+      firm_size +
+      leverage +
+      roa +
+      rd_intensity,
+    data =
+      analysis_panel
+  )
+
+stargazer(
+  model_patent_quality_control,
+  header = FALSE,
+  type = "latex",
+  title = "Patent Quality and Future Stock Returns",
+  dep.var.labels = "Future Return",
+  covariate.labels = c(
+    "Log Citation Quality",
+    "Firm Size",
+    "Leverage",
+    "ROA",
+    "R\\&D Intensity",
+    "Cash Ratio"
+  ),
+  digits = 3,
+  single.row = TRUE
+)
+```
+
+After adding the control variables to the analysis, the coefficient of Log Citation Quality increases from 0.026 to 0.036 and remains statistically significant at the 1% level. This strengthens the argument that patent quality is positively associated with future stock performance.
+
+If patent quality merely served as a proxy or substitute for firm size, profitability, leverage, or R&D intensity, the coefficient would be expected to decline substantially or become statistically insignificant when these variables are added. For example, firms with highly cited patents may also be larger, more profitable, or invest more heavily in innovation. In that case, the positive relationship observed in the regression without control variables could simply reflect the effects of these underlying firm characteristics rather than patent quality itself. However, the coefficient on patent quality becomes larger after the inclusion of controls, increasing from 0.026 to 0.036. This suggests that the positive association between patent quality and future stock returns is not explained by conventional firm characteristics. Instead, patent quality contains unique information about future stock performance beyond that captured by traditional accounting measures. The findings imply that more influential patents may reflect valuable technological innovations, competitive advantages, or future growth opportunities that are not fully reflected in traditional accounting variables. However, because the sample size differs across the two regressions due to missing control variables, part of the change in the coefficient may be attributable to differences in sample composition.
+
+The explanatory power of the model improves after the inclusion of controls. R² increases from 0.001 to 0.008, indicating that the additional firm characteristics contribute meaningful explanatory power. 
+
+Overall, the regression results provide consistent evidence that firms with more influential patents earn higher future stock returns. The positive and highly significant coefficient on patent quality supports the hypothesis that innovation quality is valued by the market and is positively associated with future stock performance. 
+
+## 5.4. Relationship between Innovative Efficiency and Future Stock Returns
+
+### 5.4.1. Without Control Variables
+
+```{r, echo=FALSE}
+analysis_panel <-
+  analysis_panel %>%
+  mutate(
+    citation_efficiency =
+      if_else(
+        !is.na(xrd) &
+        xrd > 0,
+        total_citations / xrd,
+        NA_real_
+      ),
+    log_citation_efficiency =
+      log1p(
+        citation_efficiency
+      )
+  ) %>%
+  filter(
+    !is.na(log_citation_efficiency)
+  )
+```
+
+```{r, echo=FALSE}
+plot_data_efficiency <-
+  analysis_panel %>%
+  group_by(fyear) %>%
+  mutate(
+    efficiency_quintile =
+      ntile(
+        log_citation_efficiency,
+        5
+      )
+  ) %>%
+  ungroup() %>%
+  group_by(efficiency_quintile) %>%
+  summarise(
+    avg_future_return =
+      mean(
+        future_return,
+        na.rm = TRUE
+      )
+  )
+
+ggplot(
+  plot_data_efficiency,
+  aes(
+    x = factor(efficiency_quintile),
+    y = avg_future_return
+  )
+) +
+  geom_col(
+    fill = "darkgreen",
+    width = 0.6
+  ) +
+  geom_text(aes(label = paste0(round(avg_future_return, 2))),
+            vjust = -0.5,
+            fontface = "bold",
+            size = 4) +
+  scale_y_continuous(expand = expansion(mult = c(0.02, 0.12))) +
+  labs(
+    title =
+      "Figure 6: Innovation Efficiency and Future Stock Returns",
+    x =
+      "Innovation Efficiency Quintile (1 = Lowest, 5 = Highest)",
+    y =
+      "Average Future Return"
+  ) +
+  theme_classic() +
+  theme(plot.title = element_text(hjust = 0.5, size = 12, face = "bold"))
+```
+ 
+The figure presents the relationship between innovation efficiency and future stock returns. Average future returns generally increase from the lowest innovation efficiency quintile to the fourth quintile, indicating that firms generating more influential innovation output per unit of R&D expenditure tend to achieve stronger future stock performance. Although the highest quintile shows a slight decline in average returns relative to the fourth quintile, returns remain substantially higher than those observed in the lowest quintiles. Overall, the figure supports that innovation efficiency is positively associated with future stock performance. 
+
+\newpage
+
+```{r, results='asis', echo=FALSE}
+model_efficiency <-
+  lm(
+    future_return ~
+      log_citation_efficiency,
+    data =
+      analysis_panel
+  )
+
+stargazer(
+  model_efficiency,
+  header = FALSE,
+  type = "latex",
+  title =
+    "Innovation Efficiency and Future Stock Returns",
+  dep.var.labels =
+    "Future Return",
+  covariate.labels =
+    "Log Citation Efficiency",
+  digits = 3,
+  single.row = TRUE
+)
+```
+
+**Table 5** reports a regression examining the relationship between innovation efficiency and future stock returns. Innovation efficiency is measured using the log of patent citations generated per unit of R&D expenditure (Log Citation Efficiency). A higher value in innovation efficiency indicates that a firm generates more influential innovation output for each unit of R&D expenditure, suggesting that the firm converts its innovation investments into valuable patents more effectively.
+
+The coefficient of Log Citation Efficiency is 0.023 and it is statistically significant at the 1% level. The positive coefficient suggests that firms that generate more influential innovations from a given level of R&D investment tend to earn higher future stock returns. Economically, a one unit increase in Log Citation Efficiency is associated with a 2.3% increase in next year stock returns. The R² is 0.001, which suggests that innovation efficiency alone explains around 0.1% of the variation in future stock returns.
+
+\newpage
+
+### 5.4.2. Adding Control Variables
+
+```{r, results='asis', echo=FALSE}
+model_efficiency_control <-
+  lm(
+    future_return ~
+      log_citation_efficiency +
+      firm_size +
+      leverage +
+      roa +
+      rd_intensity,
+    data =
+      analysis_panel
+  )
+
+stargazer(
+  model_efficiency_control,
+  header = FALSE,
+  type = "latex",
+  title =
+    "Innovation Efficiency and Future Stock Returns",
+  dep.var.labels =
+    "Future Return",
+  covariate.labels = c(
+    "Log Citation Efficiency",
+    "Firm Size",
+    "Leverage",
+    "ROA",
+    "R\\&D Intensity",
+    "Cash Ratio"
+  ),
+  digits = 3,
+  single.row = TRUE
+)
+```
+
+After introducing control variables to the analysis, the coefficient on Log Citation Efficiency remains positive and statistically significant, declining only slightly from 0.023 to 0.022. This suggests that the positive relationship between innovation efficiency and future stock returns is not primarily driven by differences in firm size, profitability, capital structure, or innovation spending.
+
+If innovation efficiency merely served as a proxy for those firm characteristics, the coefficient would be expected to decline substantially or become statistically insignificant when the control variables are included. However, as the coefficient remains stable after adding those variables, it indicates that innovation efficiency contains unique information about future stock performance beyond that captured by traditional accounting measures. This implies that investors may value not only the amount of resources put into innovation but also the effectiveness of how those resources are transformed into economically valuable technological output. 
+
+The explanatory power of the model improves after the inclusion of control variables. The R² increases from 0.001 to 0.006. While the overall R² remains relatively low, this level of explanatory power is typical in empirical finance research, where future stock returns are inherently difficult to predict and largely driven by unpredictable shocks (Welch & Goyal, 2008).
+
+Overall, the evidence supports the hypothesis that firms with higher innovative efficiency earn higher future stock returns. The positive and statistically significant coefficient on innovation efficiency indicates that firms that convert R&D expenditure into influential technological innovations more effectively tend to achieve superior future stock market performance. 
+
+\newpage
+
+# 6. Limitations
+
+Several limitations should be acknowledged when interpreting the findings of this study.
+
+First, the sample period is limited to 2011-2019 due to the availability of patent data from the WRDS database. As a result, the analysis may not fully capture long-term structural changes in innovation activity or stock market behaviour outside this period. To improve in future research, the sample period could be extended to determine whether the observed relationships remain stable across different economic cycles.
+
+Second, the study relies on quantified variables only, such as number of patents, patent citations, firm size, leverage, profitability, etc. Other important unobserved qualitative variables such as corporate governance quality, market competitiveness, or management are not included in the analysis. Hence, the results of this study should be interpreted as evidence of a significant relationship rather than a proof that innovation directly causes higher future returns.
+
+Third, patent related measures may not fully capture a firm's innovative activities. Although patents and patent citations are widely used proxies for innovation output and innovation quality, not all innovations are patented. Firms may rely on trade secrets, organizational innovation, or proprietary knowledge that are not reflected in patent data. As a result, the innovation measures used in this study may underestimate the innovative activities of the firms.
+
+Fourth, the sample consists only of firms that can be successfully matched across Compustat, CRSP, CCM and the WRDS databases. Observations without matching stock returns data were excluded from the final sample. This matching process may introduce selection bias if the excluded firms differ systematically from the firms that remain in the analysis. Furthermore, to construct certain variables, observations with missing financial data had to be excluded from the analysis. In particular, firms with missing or non-positive R&D expenditure could not be included in the analysis of innovation efficiency. This results in a reduction in sample size and may introduce selection bias if firms that do not report R&D expenditures differ systematically from firms that do.
+
+\newpage
+
+# 7. Conclusion
+
+This study examines whether different aspects of corporate innovation are associated with future stock returns using data from CRSP, Compustat, CCM, and the WRDS US Patent Database. This analysis considers three aspects of innovation: patent intensity, patent quality, and innovation efficiency.
+
+The empirical results provide support for all three hypotheses. First, firms with higher patent count tend to earn higher future stock returns, suggesting that greater innovation output is positively related to subsequent stock performance. Second, firms with higher patent quality, measured by patent citations per patent, also achieve higher future returns. This suggests that the economic value and influence of a firm's innovations may be positively recognized by financial markets. Third, firms with higher innovation efficiency, measured by patent citations generated per unit of R&D expenditure, tend to earn higher future stock returns as well. This finding suggests that investors value not only innovation outputs but also the effectiveness of how firms transform R&D investments into valuable technological outcomes.
+
+Overall, this study indicates that both the quantity and quality of innovation, as well as the efficiency of innovation activities, are positively associated with future stock performance. Firms that produce more patents, generate more influential patents, and utilize their R&D resources more efficiently tend to outperform their peers in subsequent periods. These results highlight the importance of innovation as a crucial potential driver of firm value and stock market performance.
+
+\newpage
+
+# 8. Reference
+
+Chronopoulos, P., & Siougle, G. (2026). Do markets reward intensive innovation? *Accounting & Finance*. https://doi.org/10.1111/acfi.70271
+
+Hall, B. H., Jaffe, A., & Trajtenberg, M. (2005). Market value and patent citations. *The Rand Journal of Economics*, 36(1), 16–38.
+
+Hirshleifer, D., Hsu, P. H., & Li, D. (2013). Innovative efficiency and stock returns. *Journal of Financial Economics*, 107(3), 632–654. https://doi.org/10.1016/j.jfineco.2012.09.011
+
+Welch, I., & Goyal, A. (2008). A comprehensive look at the empirical performance of equity premium prediction. *The Review of Financial Studies*, 21(4), 1455–1508. 
+https://doi.org/10.1093/rfs/hhm014
+
+
